@@ -248,3 +248,9 @@
 ## Deferred from: code review of 8-12-grid-trading-strategy (2026-04-09)
 
 - ~~No server-side max for gridUpperPrice/gridLowerPrice~~ — resolved: added `maximum: 1_000_000` to both fields in API schema [src/server/api/mode.ts:87-88]
+
+## Deferred from: code review of story 8-23-momentum-leverage-stop-fix (2026-04-11)
+
+- Hardcoded leverage (20) may diverge from actual per-asset leverage on Hyperliquid (e.g., BTC supports 50x) — full leverage-as-config is Story 8-22 scope [src/server/engine/strategies/momentum.ts:31]
+- ~~No upper-bound validation on trailingStopPct relative to leverage~~ — resolved: added constructor guard rejecting trailingStopPct / leverage >= 1 [src/server/engine/strategies/momentum.ts]
+- ~~Trailing stop re-initialization after restart uses current oracle price, not entry price~~ — resolved: peak initializes from Math.max/min(price, entryPrice) depending on side [src/server/engine/strategies/momentum.ts:179]

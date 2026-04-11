@@ -1,4 +1,4 @@
-import type { ModeType } from "../../../shared/types.js";
+import { toSmallestUnit, type ModeType } from "../../../shared/types.js";
 import type { FundAllocator } from "../fund-allocator.js";
 import type { PositionManager } from "../position-manager.js";
 import type { OracleClient } from "../../blockchain/oracle.js";
@@ -25,9 +25,10 @@ export interface MomentumConfig {
 const DEFAULT_FAST_EMA_PERIOD = 9;
 const DEFAULT_SLOW_EMA_PERIOD = 21;
 const DEFAULT_RSI_PERIOD = 14;
-const DEFAULT_TRAILING_STOP_PCT = 0.03;
+const DEFAULT_TRAILING_STOP_PCT = parseFloat(process.env.MOMENTUM_TRAILING_STOP_PCT || "0.05");
 const DEFAULT_ITERATION_INTERVAL_MS = 30_000;
 const DEFAULT_SLIPPAGE = 0.5;
+const DEFAULT_LEVERAGE = 20;
 const MIN_POSITION_SIZE = 10_000_000; // $10 in smallest-unit
 
 interface CrossoverState {
@@ -45,6 +46,8 @@ export class MomentumStrategy extends ModeRunner {
   private iterationCount = 0;
   private crossoverState = new Map<string, CrossoverState>();
   private trailingStops = new Map<number, TrailingStopState>();
+
+  private get effectiveTrailPct() { return this.config.trailingStopPct / DEFAULT_LEVERAGE; }
 
   get strategyName() { return "Momentum"; }
   get strategyDescription() { return "Trend-following strategy using EMA crossovers with RSI confirmation."; }
@@ -85,6 +88,9 @@ export class MomentumStrategy extends ModeRunner {
     const trailingStopPct = config.trailingStopPct ?? DEFAULT_TRAILING_STOP_PCT;
     if (trailingStopPct <= 0) {
       throw invalidStrategyConfigError(mode, "trailingStopPct must be greater than 0");
+    }
+    if (trailingStopPct / DEFAULT_LEVERAGE >= 1) {
+      throw invalidStrategyConfigError(mode, `trailingStopPct (${trailingStopPct}) must be less than leverage (${DEFAULT_LEVERAGE}) to produce a valid stop price`);
     }
 
     this.oracleClient = oracleClient;
@@ -174,8 +180,12 @@ export class MomentumStrategy extends ModeRunner {
       if (price !== null && price > 0) {
         let stopState = this.trailingStops.get(position.id);
         if (!stopState) {
-          // Initialize from current price
-          stopState = { peakPrice: price };
+          // Initialize peak from entry price or current price, whichever is more favorable
+          const entrySmallest = toSmallestUnit(position.entryPrice);
+          const initialPeak = position.side === "Long"
+            ? Math.max(price, entrySmallest)
+            : Math.min(price, entrySmallest);
+          stopState = { peakPrice: initialPeak };
           this.trailingStops.set(position.id, stopState);
         }
 
@@ -190,8 +200,8 @@ export class MomentumStrategy extends ModeRunner {
 
         if (peakUpdated) {
           const newStop = position.side === "Long"
-            ? Math.floor(stopState.peakPrice * (1 - this.config.trailingStopPct))
-            : Math.ceil(stopState.peakPrice * (1 + this.config.trailingStopPct));
+            ? Math.floor(stopState.peakPrice * (1 - this.effectiveTrailPct))
+            : Math.ceil(stopState.peakPrice * (1 + this.effectiveTrailPct));
 
           try {
             await this.positionManager.updateStopLoss(position.id, newStop);
@@ -292,10 +302,10 @@ export class MomentumStrategy extends ModeRunner {
         continue;
       }
 
-      // Initial stop-loss at trailingStopPct from entry
+      // Initial stop-loss at leverage-adjusted trailingStopPct from entry
       const stopLossPrice = side === "Long"
-        ? Math.floor(price * (1 - this.config.trailingStopPct))
-        : Math.ceil(price * (1 + this.config.trailingStopPct));
+        ? Math.floor(price * (1 - this.effectiveTrailPct))
+        : Math.ceil(price * (1 + this.effectiveTrailPct));
 
       try {
         const position = await this.positionManager.openPosition({

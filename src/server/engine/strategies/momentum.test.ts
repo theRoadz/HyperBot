@@ -133,6 +133,19 @@ describe("MomentumStrategy", () => {
       ).toThrow("Invalid strategy configuration");
     });
 
+    it("rejects trailingStopPct >= leverage (would produce invalid stop)", () => {
+      expect(
+        () =>
+          new MomentumStrategy(
+            mocks.fundAllocator as any,
+            mocks.positionManager as any,
+            mocks.broadcast,
+            mocks.oracleClient as any,
+            { pairs: ["SOL/USDC"], trailingStopPct: 20 },
+          ),
+      ).toThrow("Invalid strategy configuration");
+    });
+
     it("rejects allocation below $10 minimum", () => {
       const smallMocks = createMocks(5_000_000);
       expect(
@@ -194,6 +207,72 @@ describe("MomentumStrategy", () => {
           mode: "momentum",
           pair: "SOL/USDC",
           side: "Long",
+        }),
+      );
+    });
+  });
+
+  // --- Initial stop-loss uses leverage-adjusted trailing percentage (AC3 / Story 8-23) ---
+
+  describe("initial stop-loss uses leverage-adjusted percentage", () => {
+    it("sets Long stop at price * (1 - trailingStopPct / 20)", async () => {
+      const entryPrice = 100_000_000;
+      mocks.oracleClient.getEma.mockImplementation((_pair: string, period: number) => {
+        return period === 9 ? 99_000_000 : 101_000_000;
+      });
+      mocks.oracleClient.getRsi.mockReturnValue(55);
+      mocks.oracleClient.getPrice.mockReturnValue(entryPrice);
+
+      const strategy = new MomentumStrategy(
+        mocks.fundAllocator as any,
+        mocks.positionManager as any,
+        mocks.broadcast,
+        mocks.oracleClient as any,
+        { pairs: ["SOL/USDC"] },
+      );
+
+      await strategy.executeIteration(); // set initial crossover state
+
+      mocks.oracleClient.getEma.mockImplementation((_pair: string, period: number) => {
+        return period === 9 ? 102_000_000 : 100_000_000;
+      });
+
+      await strategy.executeIteration(); // triggers Long entry
+
+      expect(mocks.positionManager.openPosition).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stopLossPrice: Math.floor(entryPrice * (1 - 0.05 / 20)),
+        }),
+      );
+    });
+
+    it("sets Short stop at price * (1 + trailingStopPct / 20)", async () => {
+      const entryPrice = 100_000_000;
+      mocks.oracleClient.getEma.mockImplementation((_pair: string, period: number) => {
+        return period === 9 ? 102_000_000 : 100_000_000;
+      });
+      mocks.oracleClient.getRsi.mockReturnValue(45);
+      mocks.oracleClient.getPrice.mockReturnValue(entryPrice);
+
+      const strategy = new MomentumStrategy(
+        mocks.fundAllocator as any,
+        mocks.positionManager as any,
+        mocks.broadcast,
+        mocks.oracleClient as any,
+        { pairs: ["SOL/USDC"] },
+      );
+
+      await strategy.executeIteration(); // set initial crossover state
+
+      mocks.oracleClient.getEma.mockImplementation((_pair: string, period: number) => {
+        return period === 9 ? 99_000_000 : 101_000_000;
+      });
+
+      await strategy.executeIteration(); // triggers Short entry
+
+      expect(mocks.positionManager.openPosition).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stopLossPrice: Math.ceil(entryPrice * (1 + 0.05 / 20)),
         }),
       );
     });
@@ -378,7 +457,7 @@ describe("MomentumStrategy", () => {
 
       expect(mocks.positionManager.updateStopLoss).toHaveBeenCalledWith(
         42,
-        Math.floor(110_000_000 * (1 - 0.03)), // 3% trailing stop
+        Math.floor(110_000_000 * (1 - 0.05 / 20)), // leverage-adjusted trailing stop
       );
     });
   });
@@ -413,7 +492,7 @@ describe("MomentumStrategy", () => {
 
       expect(mocks.positionManager.updateStopLoss).toHaveBeenCalledWith(
         43,
-        Math.ceil(90_000_000 * (1 + 0.03)), // 3% trailing stop above trough
+        Math.ceil(90_000_000 * (1 + 0.05 / 20)), // leverage-adjusted trailing stop above trough
       );
     });
   });
@@ -477,6 +556,79 @@ describe("MomentumStrategy", () => {
       await strategy.executeIteration();
 
       expect(mocks.positionManager.updateStopLoss).not.toHaveBeenCalled();
+    });
+  });
+
+  // --- Trailing stop re-initialization uses entryPrice (Story 8-23 deferred fix) ---
+
+  describe("trailing stop re-initialization uses entryPrice", () => {
+    it("Long: initializes peak from entryPrice when current price is lower", async () => {
+      // Simulates restart: position exists but no trailing stop state
+      // Current price (95M) is below entryPrice (100). Peak should init to entryPrice (100M).
+      mocks.positionManager.getPositions.mockReturnValue([
+        { id: 42, mode: "momentum", pair: "SOL/USDC", side: "Long", size: 50, entryPrice: 100, stopLoss: 97, timestamp: Date.now() },
+      ]);
+      mocks.oracleClient.getEma.mockImplementation((_pair: string, period: number) => {
+        return period === 9 ? 102_000_000 : 100_000_000; // no reverse crossover
+      });
+      mocks.oracleClient.getPrice.mockReturnValue(95_000_000); // below entry
+
+      const strategy = new MomentumStrategy(
+        mocks.fundAllocator as any,
+        mocks.positionManager as any,
+        mocks.broadcast,
+        mocks.oracleClient as any,
+        { pairs: ["SOL/USDC"] },
+      );
+
+      await strategy.executeIteration();
+
+      // Peak should be entryPrice (100M), not current price (95M)
+      // No peak update since 95M < 100M for Long, so no updateStopLoss call
+      expect(mocks.positionManager.updateStopLoss).not.toHaveBeenCalled();
+
+      // Now price goes above entry — peak updates
+      mocks.oracleClient.getPrice.mockReturnValue(105_000_000);
+      await strategy.executeIteration();
+
+      expect(mocks.positionManager.updateStopLoss).toHaveBeenCalledWith(
+        42,
+        Math.floor(105_000_000 * (1 - 0.05 / 20)),
+      );
+    });
+
+    it("Short: initializes peak from entryPrice when current price is higher", async () => {
+      // Current price (105M) is above entryPrice (100). Peak should init to entryPrice (100M).
+      mocks.positionManager.getPositions.mockReturnValue([
+        { id: 43, mode: "momentum", pair: "SOL/USDC", side: "Short", size: 50, entryPrice: 100, stopLoss: 103, timestamp: Date.now() },
+      ]);
+      mocks.oracleClient.getEma.mockImplementation((_pair: string, period: number) => {
+        return period === 9 ? 99_000_000 : 101_000_000; // no reverse crossover
+      });
+      mocks.oracleClient.getPrice.mockReturnValue(105_000_000); // above entry
+
+      const strategy = new MomentumStrategy(
+        mocks.fundAllocator as any,
+        mocks.positionManager as any,
+        mocks.broadcast,
+        mocks.oracleClient as any,
+        { pairs: ["SOL/USDC"] },
+      );
+
+      await strategy.executeIteration();
+
+      // Peak should be entryPrice (100M), not current price (105M)
+      // No peak update since 105M > 100M for Short, so no updateStopLoss call
+      expect(mocks.positionManager.updateStopLoss).not.toHaveBeenCalled();
+
+      // Now price drops below entry — peak updates
+      mocks.oracleClient.getPrice.mockReturnValue(90_000_000);
+      await strategy.executeIteration();
+
+      expect(mocks.positionManager.updateStopLoss).toHaveBeenCalledWith(
+        43,
+        Math.ceil(90_000_000 * (1 + 0.05 / 20)),
+      );
     });
   });
 
