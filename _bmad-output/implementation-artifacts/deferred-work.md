@@ -259,3 +259,9 @@
 
 - DB insert + delete in `handleExternalClose` and `_cleanupExternallyClosedPosition` not wrapped in a transaction — crash between them leaves inconsistent state (trade recorded but position row persists). Pre-existing pattern used throughout position-manager.
 - Same coin+side across multiple modes — `handleExternalClose` uses `find()` which picks first Map entry, could release wrong mode's funds. Deferred: won't run both strategies simultaneously.
+
+## Deferred from: code review of story 10-1-fix-wallet-balance-for-direct-hyperliquid (2026-04-15)
+
+- Old malformed API response test removed with no replacement — the "BALANCE_FETCH_FAILED on non-connection API error" test now only covers pre-thrown AppError, not malformed-but-successful responses [client.test.ts:263]
+- Negative equity from liquidation not guarded — `crossMarginSummary.accountValue` can go negative during extreme volatility, no lower-bound check [client.ts:298]
+- No `available <= equity` invariant check — isolated margin scenarios could cause `withdrawable > crossMarginSummary.accountValue` [client.ts:298-302]

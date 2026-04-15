@@ -11,8 +11,10 @@ vi.mock("../lib/logger.js", () => ({
 
 // Mock @nktkas/hyperliquid
 const mockClearinghouseState = vi.fn().mockResolvedValue({
-  marginSummary: { accountValue: "1000.50" },
+  marginSummary: { accountValue: "2000.75", totalNtlPos: "0", totalRawUsd: "0", totalMarginUsed: "0" },
+  crossMarginSummary: { accountValue: "1000.50", totalNtlPos: "0", totalRawUsd: "0", totalMarginUsed: "0" },
   withdrawable: "500.25",
+  assetPositions: [],
 });
 
 const mockSpotClearinghouseState = vi.fn().mockResolvedValue({
@@ -212,28 +214,47 @@ describe("getWalletBalances", () => {
     vi.resetModules();
   });
 
-  it("returns equity (total) and available (total - hold) from spot USDC", async () => {
+  it("returns equity and available from perps clearinghouse", async () => {
     const { getWalletBalances } = await import("./client.js");
 
     const mockInfo = {
-      spotClearinghouseState: vi.fn().mockResolvedValue({
-        balances: [
-          { coin: "USDC", token: 0, total: "145.169176", hold: "66.497523", entryNtl: "0" },
-        ],
+      clearinghouseState: vi.fn().mockResolvedValue({
+        crossMarginSummary: { accountValue: "145.169176", totalNtlPos: "0", totalRawUsd: "0", totalMarginUsed: "0" },
+        withdrawable: "78.671653",
+        assetPositions: [],
       }),
     } as never;
 
     const balances = await getWalletBalances(mockInfo, "0x1234");
     expect(balances.equity).toBe(145_169_176); // 145.169176 * 1e6
-    expect(balances.available).toBe(78_671_653); // (145.169176 - 66.497523) * 1e6
+    expect(balances.available).toBe(78_671_653); // 78.671653 * 1e6
   });
 
-  it("returns 0 for both when no USDC balance", async () => {
+  it("returns correct equity and available with open positions", async () => {
     const { getWalletBalances } = await import("./client.js");
 
     const mockInfo = {
-      spotClearinghouseState: vi.fn().mockResolvedValue({
-        balances: [],
+      clearinghouseState: vi.fn().mockResolvedValue({
+        crossMarginSummary: { accountValue: "5200.00", totalNtlPos: "10000.00", totalRawUsd: "5000.00", totalMarginUsed: "500.00" },
+        withdrawable: "4500.00",
+        assetPositions: [{ position: { coin: "ETH", szi: "1.5", entryPx: "3000.00" } }],
+      }),
+    } as never;
+
+    const balances = await getWalletBalances(mockInfo, "0x1234");
+    expect(balances.equity).toBe(5_200_000_000); // 5200.00 * 1e6
+    expect(balances.available).toBe(4_500_000_000); // 4500.00 * 1e6
+    expect(balances.equity).toBeGreaterThan(balances.available);
+  });
+
+  it("returns 0 for both when account is empty", async () => {
+    const { getWalletBalances } = await import("./client.js");
+
+    const mockInfo = {
+      clearinghouseState: vi.fn().mockResolvedValue({
+        crossMarginSummary: { accountValue: "0", totalNtlPos: "0", totalRawUsd: "0", totalMarginUsed: "0" },
+        withdrawable: "0",
+        assetPositions: [],
       }),
     } as never;
 
@@ -247,7 +268,7 @@ describe("getWalletBalances", () => {
     const { getWalletBalances } = await import("./client.js");
 
     const mockInfo = {
-      spotClearinghouseState: vi.fn().mockRejectedValue(new Error("Network error")),
+      clearinghouseState: vi.fn().mockRejectedValue(new Error("Network error")),
     } as never;
 
     const promise = getWalletBalances(mockInfo, "0x1234").catch((e: unknown) => e);
@@ -259,11 +280,12 @@ describe("getWalletBalances", () => {
 
   it("throws BALANCE_FETCH_FAILED on non-connection API error", async () => {
     const { getWalletBalances } = await import("./client.js");
+    const { AppError } = await import("../lib/errors.js");
 
+    // AppError is non-retriable — withRetry won't retry it
+    const bizErr = new AppError({ severity: "warning", code: "CUSTOM", message: "bad data" });
     const mockInfo = {
-      spotClearinghouseState: vi.fn().mockResolvedValue({
-        balances: "not-an-array",
-      }),
+      clearinghouseState: vi.fn().mockRejectedValue(bizErr),
     } as never;
 
     try {
@@ -710,12 +732,12 @@ describe("getWalletBalances retry", () => {
     const { getWalletBalances } = await import("./client.js");
 
     const mockInfo = {
-      spotClearinghouseState: vi.fn()
+      clearinghouseState: vi.fn()
         .mockRejectedValueOnce(new MockHttpRequestError("ECONNREFUSED"))
         .mockResolvedValue({
-          balances: [
-            { coin: "USDC", token: 0, total: "100.00", hold: "0", entryNtl: "0" },
-          ],
+          crossMarginSummary: { accountValue: "100.00", totalNtlPos: "0", totalRawUsd: "0", totalMarginUsed: "0" },
+          withdrawable: "100.00",
+          assetPositions: [],
         }),
     } as never;
 
@@ -728,14 +750,11 @@ describe("getWalletBalances retry", () => {
   it("does NOT retry when AppError is thrown from inner logic", async () => {
     const { getWalletBalances } = await import("./client.js");
 
-    // spotClearinghouseState returns data that causes inner AppError
-    // However, the AppError is thrown AFTER the withRetry succeeds,
-    // so let's test a case where spotClearinghouseState itself is an AppError
     const { AppError } = await import("../lib/errors.js");
     const bizErr = new AppError({ severity: "warning", code: "CUSTOM", message: "business error" });
 
     const mockInfo = {
-      spotClearinghouseState: vi.fn().mockRejectedValue(bizErr),
+      clearinghouseState: vi.fn().mockRejectedValue(bizErr),
     } as never;
 
     // withRetry should NOT retry AppError — it should bubble up.
@@ -749,6 +768,6 @@ describe("getWalletBalances retry", () => {
       expectAppError(err, "BALANCE_FETCH_FAILED", "warning");
     }
     // Only called once — no retry
-    expect((mockInfo as { spotClearinghouseState: ReturnType<typeof vi.fn> }).spotClearinghouseState).toHaveBeenCalledTimes(1);
+    expect((mockInfo as { clearinghouseState: ReturnType<typeof vi.fn> }).clearinghouseState).toHaveBeenCalledTimes(1);
   });
 });

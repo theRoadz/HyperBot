@@ -291,18 +291,18 @@ export async function getWalletBalances(
   walletAddress: string,
 ): Promise<WalletBalances> {
   try {
-    const spotState = await withRetry(
-      () => info.spotClearinghouseState({ user: walletAddress }),
+    const perpsState = await withRetry(
+      () => info.clearinghouseState({ user: walletAddress }),
       "getWalletBalances",
     );
-    const usdcBalance = spotState.balances.find(
-      (b: { coin: string }) => b.coin === "USDC",
-    );
-    const total = usdcBalance ? parseFloat(usdcBalance.total) : 0;
-    const hold = usdcBalance ? parseFloat(usdcBalance.hold) : 0;
+    const accountValue = parseFloat(perpsState.crossMarginSummary.accountValue);
+    const withdrawable = parseFloat(perpsState.withdrawable);
+    if (!Number.isFinite(accountValue) || !Number.isFinite(withdrawable)) {
+      throw balanceFetchFailedError("non-numeric accountValue or withdrawable");
+    }
     return {
-      equity: Math.round(total * 1e6),
-      available: Math.round((total - hold) * 1e6),
+      equity: Math.round(accountValue * 1e6),
+      available: Math.round(withdrawable * 1e6),
     };
   } catch (err) {
     // Re-throw connection failures so callers see the real error
