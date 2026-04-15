@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
-import { stopAllModes, getEngine, getOracleClient } from "../engine/index.js";
+import { stopAllModes, getEngine, getOracleClient, stopReconciliationTimer } from "../engine/index.js";
+import { stopFillSubscription } from "../blockchain/client.js";
 import { broadcast } from "../ws/broadcaster.js";
 import { closeWebSocket } from "../ws/broadcaster.js";
 import { closeDb } from "../db/index.js";
@@ -67,6 +68,19 @@ export function registerShutdownHandlers(fastify: FastifyInstance): void {
       // Engine may not be initialized if server failed early — that's OK
       logger.error({ err }, "Error closing remaining positions during shutdown");
     }
+
+    // Step 4b: Stop fill subscription and reconciliation timer (Story 8-24)
+    try {
+      await stopFillSubscription();
+    } catch (err) {
+      logger.error({ err }, "Error stopping fill subscription during shutdown");
+    }
+    try {
+      stopReconciliationTimer();
+    } catch (err) {
+      logger.error({ err }, "Error stopping reconciliation timer during shutdown");
+    }
+    logger.info("Fill subscription and reconciliation timer stopped");
 
     // Step 5: Disconnect oracle client
     try {

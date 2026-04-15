@@ -4,13 +4,13 @@ import fastifyStatic from '@fastify/static';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { setupWebSocket, broadcast, cacheAlert } from './ws/broadcaster.js';
-import { initBlockchainClient, getConnectionStatus, getBlockchainClient } from './blockchain/client.js';
+import { initBlockchainClient, getConnectionStatus, getBlockchainClient, startFillSubscription } from './blockchain/client.js';
 import { initAssetIndices } from './blockchain/contracts.js';
 import { AppError } from './lib/errors.js';
 import { logger } from './lib/logger.js';
 import { errorHandler } from './lib/error-handler.js';
 import { EVENTS } from '../shared/events.js';
-import { initEngine, getEngine } from './engine/index.js';
+import { initEngine, getEngine, startReconciliationTimer } from './engine/index.js';
 import { registerShutdownHandlers } from './lib/shutdown.js';
 import modeRoutes from './api/mode.js';
 import statusRoutes from './api/status.js';
@@ -116,6 +116,23 @@ try {
       logger.error({ err: recoveryErr }, "Crash recovery reconciliation failed");
     }
   }
+
+  // Start fill subscription for real-time stop-loss detection (Story 8-24)
+  if (bcClient) {
+    try {
+      const engine = getEngine();
+      await startFillSubscription(bcClient.walletAddress, (fill) => {
+        engine.positionManager.handleExternalClose(fill).catch((err) => {
+          logger.error({ err, fill }, "Error handling external fill");
+        });
+      });
+    } catch (fillErr) {
+      logger.error({ err: fillErr }, "Failed to start fill subscription — falling back to periodic reconciliation only");
+    }
+  }
+
+  // Start periodic reconciliation timer as fallback (Story 8-24)
+  startReconciliationTimer();
 
   // Register shutdown handlers (SIGINT/SIGTERM) after engine init and crash recovery
   registerShutdownHandlers(fastify);

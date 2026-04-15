@@ -17,6 +17,7 @@ import {
 } from "../blockchain/contracts.js";
 import type { ClosePositionResult } from "../blockchain/contracts.js";
 import {
+  AppError,
   shutdownInProgressError,
   modeKillSwitchedError,
   noBlockchainClientError,
@@ -379,6 +380,113 @@ export class PositionManager {
     return toDisplayPosition(internalPos);
   }
 
+  /**
+   * Handles a position closed externally (e.g., stop-loss triggered on Hyperliquid, manual close).
+   * Called by WebSocket fill subscription and periodic reconciliation.
+   * Idempotent — returns silently if position is already gone.
+   */
+  async handleExternalClose(params: {
+    coin: string;
+    side: TradeSide;
+    exitPrice: number;  // smallest-unit
+    closedPnl: number;  // smallest-unit
+    fees: number;       // smallest-unit
+    txHash: string;
+  }): Promise<void> {
+    // Find matching position by coin + side
+    const match = [...this.positions.entries()].find(
+      ([, p]) => p.pair.startsWith(params.coin + "/") && p.side === params.side,
+    );
+
+    if (!match) {
+      // Already cleaned up or untracked position — idempotent
+      return;
+    }
+
+    const [positionId, pos] = match;
+
+    logger.info(
+      { positionId, mode: pos.mode, pair: pos.pair, side: pos.side, txHash: params.txHash },
+      "Position closed externally (stop-loss triggered)",
+    );
+
+    const now = Date.now();
+    const exitPrice = params.exitPrice;
+    const computedPnl = params.closedPnl;
+    const fees = params.fees;
+
+    try {
+      const db = getDb();
+      assertSafeInteger(pos.size, "trade.size");
+      assertSafeInteger(exitPrice, "trade.price");
+      assertSafeInteger(computedPnl, "trade.pnl");
+      assertSafeInteger(fees, "trade.fees");
+      assertSafeInteger(now, "trade.timestamp");
+
+      db.insert(tradesTable)
+        .values({
+          mode: pos.mode,
+          pair: pos.pair,
+          side: pos.side,
+          size: pos.size,
+          price: exitPrice,
+          pnl: computedPnl,
+          fees,
+          timestamp: now,
+        })
+        .run();
+
+      db.delete(positionsTable).where(eq(positionsTable.id, positionId)).run();
+    } catch (dbErr) {
+      logger.error(
+        { dbErr, positionId, mode: pos.mode },
+        "DB write failed during external close — continuing with memory cleanup",
+      );
+    }
+
+    this.positions.delete(positionId);
+
+    const returnedAmount = Math.max(0, pos.size + computedPnl - fees);
+    this.fundAllocator.release(pos.mode, returnedAmount);
+    this.fundAllocator.recordTrade(pos.mode, pos.size, computedPnl);
+    this._onTradeRecorded?.(pos.mode, pos.size, computedPnl);
+
+    this.broadcast(EVENTS.POSITION_CLOSED, {
+      mode: pos.mode,
+      pair: pos.pair,
+      side: pos.side,
+      size: fromSmallestUnit(pos.size),
+      exitPrice: fromSmallestUnit(exitPrice),
+      pnl: fromSmallestUnit(computedPnl),
+    });
+
+    this.broadcast(EVENTS.TRADE_EXECUTED, {
+      mode: pos.mode,
+      pair: pos.pair,
+      side: pos.side,
+      size: fromSmallestUnit(pos.size),
+      price: fromSmallestUnit(exitPrice),
+      pnl: fromSmallestUnit(computedPnl),
+      fees: fromSmallestUnit(fees),
+    });
+
+    this.broadcast(EVENTS.STATS_UPDATED, {
+      mode: pos.mode,
+      ...this.fundAllocator.getStats(pos.mode),
+    });
+
+    // Kill-switch check
+    if (!this._killSwitchActive.has(pos.mode)) {
+      if (this.fundAllocator.checkKillSwitch(pos.mode)) {
+        logger.warn({ mode: pos.mode }, "Kill switch triggered after external close");
+        this._modeStatus.set(pos.mode, "kill-switch");
+        this._killSwitchActive.add(pos.mode);
+        await this.closeAllForMode(pos.mode);
+        this._onKillSwitch?.(pos.mode);
+      }
+    }
+  }
+
   async closePosition(
     positionId: number,
     opts?: { skipKillSwitchCheck?: boolean },
@@ -407,6 +515,19 @@ export class PositionManager {
         baseSz: pos.filledSz,
       });
     } catch (err) {
+      // Check if position is already closed on-chain (e.g., stop-loss triggered)
+      const errCode = err instanceof AppError ? err.code : "";
+      const isAlreadyClosed = errCode === "CLOSE_FAILED" || errCode === "CLOSE_NOT_FILLED";
+
+      if (isAlreadyClosed) {
+        // Position already closed on-chain — clean up gracefully
+        logger.info(
+          { positionId, mode: pos.mode, pair: pos.pair, side: pos.side },
+          "Position already closed on-chain (likely stop-loss) — cleaning up",
+        );
+        return this._cleanupExternallyClosedPosition(pos, positionId, opts);
+      }
+
       logger.error({ err, positionId, mode: pos.mode, code: "POSITION_CLOSE_FAILED" }, "Failed to close position on-chain");
       // AC#3: Broadcast critical alert — position remains tracked, on-chain stop-loss is safety net
       const stopLossDisplay = fromSmallestUnit(pos.stopLoss);
@@ -548,6 +669,121 @@ export class PositionManager {
     // Step 11: Return
     return {
       ...closeResult,
+      position: toDisplayPosition(pos),
+    };
+  }
+
+  /**
+   * Cleans up a position that was closed externally (e.g., stop-loss triggered on-chain).
+   * Removes from memory + DB, releases funds conservatively (pnl=0, fees=0), records trade, broadcasts events.
+   */
+  private async _cleanupExternallyClosedPosition(
+    pos: InternalPosition,
+    positionId: number,
+    opts?: { skipKillSwitchCheck?: boolean },
+  ): Promise<ClosePositionResult & { position: Position }> {
+    const now = Date.now();
+    // Conservative: use entry price as exit (actual PnL unknown), no fees
+    const exitPrice = pos.entryPrice;
+    const computedPnl = 0;
+    const fees = 0;
+
+    try {
+      const db = getDb();
+      assertSafeInteger(pos.size, "trade.size");
+      assertSafeInteger(exitPrice, "trade.price");
+      assertSafeInteger(now, "trade.timestamp");
+
+      db.insert(tradesTable)
+        .values({
+          mode: pos.mode,
+          pair: pos.pair,
+          side: pos.side,
+          size: pos.size,
+          price: exitPrice,
+          pnl: computedPnl,
+          fees,
+          timestamp: now,
+        })
+        .run();
+
+      db.delete(positionsTable).where(eq(positionsTable.id, positionId)).run();
+    } catch (dbErr) {
+      logger.error(
+        { dbErr, positionId, mode: pos.mode },
+        "DB write failed during external close cleanup — continuing with memory cleanup",
+      );
+    }
+
+    this.positions.delete(positionId);
+
+    const returnedAmount = Math.max(0, pos.size);
+    this.fundAllocator.release(pos.mode, returnedAmount);
+    this.fundAllocator.recordTrade(pos.mode, pos.size, computedPnl);
+    this._onTradeRecorded?.(pos.mode, pos.size, computedPnl);
+
+    this.broadcast(EVENTS.POSITION_CLOSED, {
+      mode: pos.mode,
+      pair: pos.pair,
+      side: pos.side,
+      size: fromSmallestUnit(pos.size),
+      exitPrice: fromSmallestUnit(exitPrice),
+      pnl: fromSmallestUnit(computedPnl),
+    });
+
+    this.broadcast(EVENTS.TRADE_EXECUTED, {
+      mode: pos.mode,
+      pair: pos.pair,
+      side: pos.side,
+      size: fromSmallestUnit(pos.size),
+      price: fromSmallestUnit(exitPrice),
+      pnl: fromSmallestUnit(computedPnl),
+      fees: fromSmallestUnit(fees),
+    });
+
+    this.broadcast(EVENTS.STATS_UPDATED, {
+      mode: pos.mode,
+      ...this.fundAllocator.getStats(pos.mode),
+    });
+
+    // Kill-switch check
+    if (!opts?.skipKillSwitchCheck && !this._killSwitchActive.has(pos.mode)) {
+      if (this.fundAllocator.checkKillSwitch(pos.mode)) {
+        logger.warn({ mode: pos.mode }, "Kill switch triggered after external close");
+        this._modeStatus.set(pos.mode, "kill-switch");
+        this._killSwitchActive.add(pos.mode);
+        const summary = await this.closeAllForMode(pos.mode);
+        const triggeringDetail: ClosedPositionDetail = {
+          pair: pos.pair,
+          side: pos.side,
+          entryPrice: fromSmallestUnit(pos.entryPrice),
+          exitPrice: fromSmallestUnit(exitPrice),
+        };
+        const allDetails = [triggeringDetail, ...summary.closedDetails];
+        const totalClosed = summary.count + 1;
+        const positionDetails = allDetails
+          .map((d) => `  ${d.pair} ${d.side} @ ${d.entryPrice} → ${d.exitPrice}`)
+          .join("\n");
+        const lossAmount = Math.abs(summary.totalPnl);
+        this.broadcast(EVENTS.ALERT_TRIGGERED, {
+          severity: "critical",
+          code: "KILL_SWITCH_TRIGGERED",
+          message: `Kill switch triggered on ${pos.mode}`,
+          mode: pos.mode,
+          details: `Closed ${totalClosed} positions. Loss: $${lossAmount.toFixed(2)}.\n${positionDetails}`,
+          resolution: "Review positions and re-allocate funds to restart the mode.",
+          positionsClosed: totalClosed,
+          lossAmount,
+        });
+        this._onKillSwitch?.(pos.mode);
+      }
+    }
+
+    return {
+      txHash: "external-close",
+      exitPrice,
+      pnl: computedPnl,
+      fees,
       position: toDisplayPosition(pos),
     };
   }

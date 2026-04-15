@@ -254,3 +254,8 @@
 - Hardcoded leverage (20) may diverge from actual per-asset leverage on Hyperliquid (e.g., BTC supports 50x) — full leverage-as-config is Story 8-22 scope [src/server/engine/strategies/momentum.ts:31]
 - ~~No upper-bound validation on trailingStopPct relative to leverage~~ — resolved: added constructor guard rejecting trailingStopPct / leverage >= 1 [src/server/engine/strategies/momentum.ts]
 - ~~Trailing stop re-initialization after restart uses current oracle price, not entry price~~ — resolved: peak initializes from Math.max/min(price, entryPrice) depending on side [src/server/engine/strategies/momentum.ts:179]
+
+## Deferred from: code review of story 8-24-detect-sl-execution (2026-04-12)
+
+- DB insert + delete in `handleExternalClose` and `_cleanupExternallyClosedPosition` not wrapped in a transaction — crash between them leaves inconsistent state (trade recorded but position row persists). Pre-existing pattern used throughout position-manager.
+- Same coin+side across multiple modes — `handleExternalClose` uses `find()` which picks first Map entry, could release wrong mode's funds. Deferred: won't run both strategies simultaneously.

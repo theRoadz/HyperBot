@@ -1,6 +1,7 @@
 import { privateKeyToAccount } from "viem/accounts";
 import type { PrivateKeyAccount } from "viem";
-import { HttpTransport, ExchangeClient, InfoClient, HttpRequestError } from "@nktkas/hyperliquid";
+import { HttpTransport, WebSocketTransport, ExchangeClient, InfoClient, SubscriptionClient, HttpRequestError } from "@nktkas/hyperliquid";
+import type { ISubscription } from "@nktkas/hyperliquid";
 import { logger } from "../lib/logger.js";
 import {
   AppError,
@@ -362,6 +363,76 @@ export async function getPredictedFundings(
 
   cachedFundings = { data: result, expiry: Date.now() + FUNDING_CACHE_TTL_MS };
   return result;
+}
+
+// --- Fill subscription for stop-loss detection (Story 8-24) ---
+
+export interface ExternalFillData {
+  coin: string;
+  side: "Long" | "Short";
+  exitPrice: number;  // smallest-unit
+  closedPnl: number;  // smallest-unit
+  fees: number;       // smallest-unit
+  txHash: string;
+}
+
+let wsTransport: WebSocketTransport | null = null;
+let fillSubscription: ISubscription | null = null;
+
+export async function startFillSubscription(
+  walletAddress: `0x${string}`,
+  onFillDetected: (fill: ExternalFillData) => void,
+): Promise<void> {
+  // Guard against double-start — stop previous subscription if exists
+  await stopFillSubscription();
+
+  wsTransport = new WebSocketTransport();
+  const subClient = new SubscriptionClient({ transport: wsTransport });
+
+  fillSubscription = await subClient.userFills(
+    { user: walletAddress },
+    (event) => {
+      // Skip initial snapshot — only process live fills
+      if (event.isSnapshot) return;
+
+      for (const fill of event.fills) {
+        // Only process position-closing fills
+        if (!fill.dir.includes("Close") || parseFloat(fill.startPosition) === 0) {
+          continue;
+        }
+
+        const exitPx = parseFloat(fill.px);
+        const closedPnl = parseFloat(fill.closedPnl);
+        // fee and builderFee are absolute USDC amounts (feeToken = "USDC")
+        const totalFee = Math.abs(parseFloat(fill.fee)) + (fill.builderFee ? Math.abs(parseFloat(fill.builderFee)) : 0);
+
+        // Determine side that was closed: "Close Long" → Long was closed, "Close Short" → Short was closed
+        const side: "Long" | "Short" = fill.dir.includes("Long") ? "Long" : "Short";
+
+        onFillDetected({
+          coin: fill.coin,
+          side,
+          exitPrice: Math.round(exitPx * 1e6),
+          closedPnl: Math.round(closedPnl * 1e6),
+          fees: Math.round(totalFee * 1e6),
+          txHash: fill.hash,
+        });
+      }
+    },
+  );
+
+  logger.info({ walletAddress }, "Fill subscription started for stop-loss detection");
+}
+
+export async function stopFillSubscription(): Promise<void> {
+  if (fillSubscription) {
+    await fillSubscription.unsubscribe();
+    fillSubscription = null;
+  }
+  if (wsTransport) {
+    await wsTransport.close();
+    wsTransport = null;
+  }
 }
 
 export async function getConnectionStatus(): Promise<ConnectionStatusData | null> {

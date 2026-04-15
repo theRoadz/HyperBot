@@ -272,3 +272,66 @@ export function getEngine(): {
   }
   return { fundAllocator, positionManager, sessionManager };
 }
+
+// --- Periodic reconciliation timer (Story 8-24) ---
+
+const RECONCILIATION_INTERVAL_MS = 60_000;
+let reconciliationInterval: ReturnType<typeof setInterval> | null = null;
+
+export function startReconciliationTimer(): void {
+  if (reconciliationInterval) return; // already running
+
+  reconciliationInterval = setInterval(async () => {
+    if (!positionManager) return;
+
+    const openPositions = positionManager.getPositions();
+    if (openPositions.length === 0) return; // nothing to reconcile
+
+    const bcClient = getBlockchainClient();
+    if (!bcClient) return;
+
+    try {
+      const state = await bcClient.info.clearinghouseState({ user: bcClient.walletAddress });
+      const onChainPositions = state.assetPositions ?? [];
+
+      // Build set of on-chain coins with open positions
+      const onChainCoins = new Set<string>();
+      for (const ap of onChainPositions) {
+        const pos = ap.position;
+        const szi = parseFloat(pos.szi);
+        if (szi !== 0) {
+          onChainCoins.add(pos.coin);
+        }
+      }
+
+      // Check each in-memory position against on-chain state
+      for (const position of openPositions) {
+        const coin = position.pair.split("/")[0];
+        if (!onChainCoins.has(coin)) {
+          // Position is gone on-chain — clean up
+          logger.warn(
+            { mode: position.mode, pair: position.pair, side: position.side },
+            "Periodic reconciliation: position closed on-chain but still tracked — cleaning up",
+          );
+          await positionManager.handleExternalClose({
+            coin,
+            side: position.side,
+            exitPrice: Math.round(position.entryPrice * 1e6), // conservative: use entry price
+            closedPnl: 0,
+            fees: 0,
+            txHash: "reconciliation",
+          });
+        }
+      }
+    } catch (err) {
+      logger.error({ err }, "Periodic reconciliation failed");
+    }
+  }, RECONCILIATION_INTERVAL_MS);
+}
+
+export function stopReconciliationTimer(): void {
+  if (reconciliationInterval) {
+    clearInterval(reconciliationInterval);
+    reconciliationInterval = null;
+  }
+}

@@ -1156,4 +1156,205 @@ describe("PositionManager", () => {
       expect(db.select().from(positionsTable).all()).toHaveLength(1);
     });
   });
+
+  describe("handleExternalClose (Story 8-24)", () => {
+    it("removes position, releases funds, records trade, broadcasts events", async () => {
+      allocator.setAllocation("momentum", 400_000_000);
+
+      const pos = await pm.openPosition({
+        mode: "momentum",
+        pair: "SOL/USDC",
+        side: "Long",
+        size: 10_000_000,
+        slippage: 0.5,
+        stopLossPrice: 95_000_000,
+      });
+
+      mockBroadcast.mockClear();
+
+      await pm.handleExternalClose({
+        coin: "SOL",
+        side: "Long",
+        exitPrice: 105_000_000,
+        closedPnl: 500_000, // +$0.50
+        fees: 10_000,
+        txHash: "hl-sl-123",
+      });
+
+      // Position removed from memory
+      expect(pm.getPositions()).toHaveLength(0);
+
+      // Position removed from DB
+      const db = getDb();
+      expect(db.select().from(positionsTable).all()).toHaveLength(0);
+
+      // Trade recorded
+      const trades = db.select().from(tradesTable).all();
+      expect(trades).toHaveLength(1);
+      expect(trades[0].pnl).toBe(500_000);
+      expect(trades[0].fees).toBe(10_000);
+
+      // Funds released (size + pnl - fees), clamped to allocation
+      // remaining was 390M after opening, release returns size(10M) + pnl(0.5M) - fees(0.01M) = 10.49M
+      // 390M + 10.49M = 400.49M, clamped to allocation of 400M
+      expect(allocator.getAllocation("momentum").remaining).toBe(400_000_000);
+
+      // Events broadcast
+      const events = mockBroadcast.mock.calls.map((c: unknown[]) => c[0]);
+      expect(events).toContain("position.closed");
+      expect(events).toContain("trade.executed");
+      expect(events).toContain("stats.updated");
+    });
+
+    it("returns silently when position is already gone (idempotent)", async () => {
+      mockBroadcast.mockClear();
+
+      await pm.handleExternalClose({
+        coin: "SOL",
+        side: "Long",
+        exitPrice: 105_000_000,
+        closedPnl: 0,
+        fees: 0,
+        txHash: "hl-sl-999",
+      });
+
+      // No events broadcast — nothing to clean up
+      expect(mockBroadcast).not.toHaveBeenCalled();
+    });
+
+    it("matches position by coin prefix and side correctly", async () => {
+      allocator.setAllocation("momentum", 400_000_000);
+
+      await pm.openPosition({
+        mode: "momentum",
+        pair: "ETH/USDC",
+        side: "Short",
+        size: 10_000_000,
+        slippage: 0.5,
+        stopLossPrice: 105_000_000,
+      });
+
+      // Try with wrong coin — should not match
+      await pm.handleExternalClose({
+        coin: "SOL",
+        side: "Short",
+        exitPrice: 95_000_000,
+        closedPnl: 0,
+        fees: 0,
+        txHash: "hl-wrong",
+      });
+      expect(pm.getPositions()).toHaveLength(1);
+
+      // Try with wrong side — should not match
+      await pm.handleExternalClose({
+        coin: "ETH",
+        side: "Long",
+        exitPrice: 95_000_000,
+        closedPnl: 0,
+        fees: 0,
+        txHash: "hl-wrong-side",
+      });
+      expect(pm.getPositions()).toHaveLength(1);
+
+      // Correct coin + side — should match and remove
+      await pm.handleExternalClose({
+        coin: "ETH",
+        side: "Short",
+        exitPrice: 95_000_000,
+        closedPnl: 500_000,
+        fees: 5_000,
+        txHash: "hl-correct",
+      });
+      expect(pm.getPositions()).toHaveLength(0);
+    });
+  });
+
+  describe("graceful handling of already-closed positions (Story 8-24)", () => {
+    it("cleans up gracefully when close fails with CLOSE_FAILED (position already closed on-chain)", async () => {
+      allocator.setAllocation("volumeMax", 400_000_000);
+
+      const pos = await pm.openPosition({
+        mode: "volumeMax",
+        pair: "SOL/USDC",
+        side: "Long",
+        size: 10_000_000,
+        slippage: 0.5,
+        stopLossPrice: 95_000_000,
+      });
+
+      // Simulate position already closed on-chain (stop-loss triggered)
+      vi.mocked(contracts.closePosition).mockRejectedValueOnce(
+        new AppError({ severity: "warning", code: "CLOSE_FAILED", message: "No position", details: "", resolution: "" }),
+      );
+      mockBroadcast.mockClear();
+
+      const result = await pm.closePosition(pos.id);
+
+      // Position should be removed from memory and DB
+      expect(pm.getPositions()).toHaveLength(0);
+      const db = getDb();
+      expect(db.select().from(positionsTable).all()).toHaveLength(0);
+
+      // Funds should be released
+      expect(allocator.getAllocation("volumeMax").remaining).toBe(400_000_000);
+
+      // Trade should be recorded in DB
+      const trades = db.select().from(tradesTable).all();
+      expect(trades).toHaveLength(1);
+
+      // Events should be broadcast
+      const events = mockBroadcast.mock.calls.map((c: unknown[]) => c[0]);
+      expect(events).toContain("position.closed");
+      expect(events).toContain("trade.executed");
+      expect(events).toContain("stats.updated");
+
+      // Result should have synthetic values
+      expect(result.txHash).toBe("external-close");
+      expect(result.pnl).toBe(0);
+      expect(result.fees).toBe(0);
+    });
+
+    it("cleans up gracefully when close fails with CLOSE_NOT_FILLED (IOC reduce-only not filled)", async () => {
+      allocator.setAllocation("volumeMax", 400_000_000);
+
+      const pos = await pm.openPosition({
+        mode: "volumeMax",
+        pair: "SOL/USDC",
+        side: "Short",
+        size: 10_000_000,
+        slippage: 0.5,
+        stopLossPrice: 105_000_000,
+      });
+
+      vi.mocked(contracts.closePosition).mockRejectedValueOnce(
+        new AppError({ severity: "warning", code: "CLOSE_NOT_FILLED", message: "IOC not filled", details: "", resolution: "" }),
+      );
+      mockBroadcast.mockClear();
+
+      const result = await pm.closePosition(pos.id);
+
+      expect(pm.getPositions()).toHaveLength(0);
+      expect(result.txHash).toBe("external-close");
+    });
+
+    it("still throws for non-position errors (e.g., chain unavailable)", async () => {
+      allocator.setAllocation("volumeMax", 400_000_000);
+
+      const pos = await pm.openPosition({
+        mode: "volumeMax",
+        pair: "SOL/USDC",
+        side: "Long",
+        size: 10_000_000,
+        slippage: 0.5,
+        stopLossPrice: 95_000_000,
+      });
+
+      vi.mocked(contracts.closePosition).mockRejectedValueOnce(new Error("Chain unavailable"));
+
+      await expect(pm.closePosition(pos.id)).rejects.toThrow();
+
+      // Position should still be tracked
+      expect(pm.getPositions()).toHaveLength(1);
+    });
+  });
 });
