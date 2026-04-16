@@ -1,10 +1,32 @@
 .env
+.env.*
+!.env.example
 node_modules/
 dist/
-valbot.db
+build/
+*.db
 *.db-journal
 *.db-shm
 *.db-wal
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Editor/OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Scratch / local-only
+browser-script*.js
+letter.md
+_bmad-output/implementation-artifacts/todo.md
+_bmad-output/implementation-artifacts/story-*-diff.txt
 
 # AI/Agent tooling
 _bmad/
