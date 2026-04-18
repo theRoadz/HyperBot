@@ -18,7 +18,21 @@ import tradesRoutes from './api/trades.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const fastify = Fastify({ logger: true });
+const fastify = Fastify({ logger: true, trustProxy: true });
+
+// Scan patterns that should never hit the SPA fallback (PHP exploit probes, WebDAV, Docker API, etc.)
+const SCAN_URL_PATTERNS = [
+  /\.php(\?|$|\/)/i,
+  /\.aspx?(\?|$|\/)/i,
+  /\/vendor\//i,
+  /\/phpunit\//i,
+  /\/wp-(admin|login|content|includes)\//i,
+  /\/\.(env|git|aws|ssh)/i,
+  /\/containers\/json/i,
+  /\\think\\/i,
+  /pearcmd/i,
+];
+const SCAN_METHODS = new Set(["PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "TRACE", "TRACK", "DEBUG"]);
 
 // Register API route plugins
 await fastify.register(modeRoutes);
@@ -37,6 +51,11 @@ if (process.env.NODE_ENV === 'production') {
 
 // SPA catch-all scoped to non-API routes
 fastify.setNotFoundHandler(async (request, reply) => {
+  // Reject scan/exploit probes before SPA fallback so they don't get a 200 with index.html
+  if (SCAN_METHODS.has(request.method) || SCAN_URL_PATTERNS.some((re) => re.test(request.url))) {
+    return reply.status(404).send();
+  }
+
   if (request.url.startsWith('/api/')) {
     return reply.status(404).send({
       error: {
